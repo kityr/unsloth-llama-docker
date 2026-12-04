@@ -1,16 +1,15 @@
-
 # unsloth-llama-docker
 
-Drop-in replacements for the official `ghcr.io/ggml-org/llama.cpp` `llama-server` images, rebuilt automatically every 6 hours from [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) releases in two flavors:
+Drop-in replacements for the official `ghcr.io/ggml-org/llama.cpp` `llama-server` images, rebuilt automatically every 6 hours in two flavors:
 
-- **Upstream (`:<variant>`):** Clean builds directly from the latest `ggml-org/llama.cpp` release tag.
-- **Unsloth (`:<variant>-unsloth`):** Latest `ggml-org/llama.cpp` release with open PR pins from [`unslothai/llama.cpp`](https://github.com/unslothai/llama.cpp) (`scripts/unsloth/pr-set.json`) merged on top.
+- **Upstream (`:<variant>`):** Clean builds from the latest [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) release tag.
+- **Unsloth (`:<variant>-unsloth`):** Builds from the latest [`unslothai/llama.cpp`](https://github.com/unslothai/llama.cpp) release tag (matched upstream base + Unsloth's `pr-set.json` patches).
 
 ## Available Images
 
-Every image is published with both a rolling tag and a pinned version tag:
+Every image is tagged with both its rolling name and pinned release tag:
 - **Upstream pinned:** `:<variant>-<upstream_tag>` (e.g. `:server-cuda13-sm89-b12973`)
-- **Unsloth pinned:** `:<variant>-unsloth-<upstream_tag>-<scripts_sha>` (e.g. `:server-cuda13-sm89-unsloth-b12973-a1b2c3d`)
+- **Unsloth pinned:** `:<variant>-unsloth-<unsloth_release>` (e.g. `:server-cuda13-sm89-unsloth-b12676-mix-c32dcc8`)
 
 | Variant | Target Hardware | Upstream | Unsloth |
 | :--- | :--- | :--- | :--- |
@@ -23,7 +22,7 @@ Every image is published with both a rolling tag and a pinned version tag:
 ### Quick Pull
 
 ```bash
-# CPU (append -unsloth for patched build)
+# CPU (append -unsloth for Unsloth's patched build)
 podman pull ghcr.io/kityr/unsloth-llama-docker:server
 
 # CUDA 13 (all architectures)
@@ -38,7 +37,6 @@ podman pull ghcr.io/kityr/unsloth-llama-docker:server-rocm
 
 # Vulkan
 podman pull ghcr.io/kityr/unsloth-llama-docker:server-vulkan
-
 ```
 
 ## Podman Quadlet Example
@@ -53,7 +51,7 @@ After=network-online.target
 
 [Container]
 # Variants: :server, :server-cuda13, :server-cuda13-sm89, :server-rocm, :server-vulkan
-# Append -unsloth (e.g. :server-cuda13-sm89-unsloth) to use Unsloth's PR-patched build
+# Append -unsloth (e.g. :server-cuda13-sm89-unsloth) to use Unsloth's patched build
 Image=ghcr.io/kityr/unsloth-llama-docker:server-cuda13
 ContainerName=llama-server
 
@@ -85,7 +83,6 @@ RestartSec=5s
 
 [Install]
 WantedBy=multi-user.target
-
 ```
 
 Enable and start the service (if rootless, add `--user` after `systemctl`, and omit `sudo`):
@@ -94,7 +91,4 @@ Enable and start the service (if rootless, add `--user` after `systemctl`, and o
 sudo systemctl daemon-reload
 sudo systemctl enable --now llama-server
 journalctl -fu llama-server # watch the service logs as it pulls the image and starts up
-
-```
-
 ```
