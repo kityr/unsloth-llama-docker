@@ -10,7 +10,7 @@ on:
         required: false
         default: ""
       unsloth_ref:
-        description: "Branch or tag in unslothai/llama.cpp for PR pins (empty = default branch)"
+        description: "Release tag in unslothai/llama.cpp (empty = latest release)"
         required: false
         default: ""
       flavor:
@@ -32,10 +32,10 @@ jobs:
     permissions:
       packages: read
     outputs:
-      base: ${{ steps.check.outputs.base }}
-      unsloth_ref: ${{ steps.check.outputs.unsloth_ref }}
+      upstream_ref: ${{ steps.check.outputs.upstream_ref }}
       upstream_tag: ${{ steps.check.outputs.upstream_tag }}
-      unsloth_tag: ${{ steps.check.outputs.unsloth_tag }}
+      unsloth_ref: ${{ steps.check.outputs.unsloth_ref }}
+      unsloth_base: ${{ steps.check.outputs.unsloth_base }}
       repo_lc: ${{ steps.check.outputs.repo_lc }}
       cuda_version: ${{ steps.check.outputs.cuda_version }}
       build_upstream: ${{ steps.check.outputs.build_upstream }}
@@ -49,7 +49,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Check upstream release and Unsloth pins
+      - name: Check upstream and Unsloth releases
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -59,9 +59,9 @@ jobs:
           FLAVOR="${{ github.event.inputs.flavor || 'all' }}"
 
           if [ -n "${{ github.event.inputs.upstream_ref }}" ]; then
-            BASE="${{ github.event.inputs.upstream_ref }}"
+            UPSTREAM_REF="${{ github.event.inputs.upstream_ref }}"
           else
-            BASE=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+            UPSTREAM_REF=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
               "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=1" | jq -r '.[0].tag_name')
           fi
 
@@ -69,19 +69,11 @@ jobs:
             UNSLOTH_REF="${{ github.event.inputs.unsloth_ref }}"
           else
             UNSLOTH_REF=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
-              "https://api.github.com/repos/unslothai/llama.cpp" | jq -r '.default_branch')
+              "https://api.github.com/repos/unslothai/llama.cpp/releases?per_page=1" | jq -r '.[0].tag_name')
           fi
 
-          UNSLOTH_SHA=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
-            "https://api.github.com/repos/unslothai/llama.cpp/commits?sha=${UNSLOTH_REF}&path=scripts/unsloth&per_page=1" | jq -r '.[0].sha[:7]')
-          if [ -z "${UNSLOTH_SHA}" ] || [ "${UNSLOTH_SHA}" = "null" ]; then
-            UNSLOTH_SHA=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
-              "https://api.github.com/repos/unslothai/llama.cpp/commits/${UNSLOTH_REF}" | jq -r '.sha[:7]')
-          fi
-
-          SAFE_BASE="${BASE//\//-}"
-          UPSTREAM_TAG="${SAFE_BASE}"
-          UNSLOTH_TAG="${SAFE_BASE}-${UNSLOTH_SHA}"
+          UPSTREAM_TAG="${UPSTREAM_REF//\//-}"
+          UNSLOTH_BASE="${UNSLOTH_REF%%-mix-*}"
 
           BUILD_UPSTREAM=false
           BUILD_UNSLOTH=false
@@ -94,7 +86,7 @@ jobs:
               if ! docker manifest inspect "ghcr.io/${REPO_LC}:${VARIANT}-${UPSTREAM_TAG}" > /dev/null 2>&1; then
                 BUILD_UPSTREAM=true
               fi
-              if ! docker manifest inspect "ghcr.io/${REPO_LC}:${VARIANT}-unsloth-${UNSLOTH_TAG}" > /dev/null 2>&1; then
+              if ! docker manifest inspect "ghcr.io/${REPO_LC}:${VARIANT}-unsloth-${UNSLOTH_REF}" > /dev/null 2>&1; then
                 BUILD_UNSLOTH=true
               fi
             done
@@ -105,10 +97,10 @@ jobs:
 
           echo "repo_lc=${REPO_LC}" >> "$GITHUB_OUTPUT"
           echo "cuda_version=${CUDA_VER}" >> "$GITHUB_OUTPUT"
-          echo "base=${BASE}" >> "$GITHUB_OUTPUT"
-          echo "unsloth_ref=${UNSLOTH_REF}" >> "$GITHUB_OUTPUT"
+          echo "upstream_ref=${UPSTREAM_REF}" >> "$GITHUB_OUTPUT"
           echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
-          echo "unsloth_tag=${UNSLOTH_TAG}" >> "$GITHUB_OUTPUT"
+          echo "unsloth_ref=${UNSLOTH_REF}" >> "$GITHUB_OUTPUT"
+          echo "unsloth_base=${UNSLOTH_BASE}" >> "$GITHUB_OUTPUT"
           echo "build_upstream=${BUILD_UPSTREAM}" >> "$GITHUB_OUTPUT"
           echo "build_unsloth=${BUILD_UNSLOTH}" >> "$GITHUB_OUTPUT"
           echo "flavors=${FLAVORS}" >> "$GITHUB_OUTPUT"
@@ -118,14 +110,15 @@ jobs:
     if: needs.check-release.outputs.flavors != '[]'
     runs-on: ubuntu-latest
     steps:
-      - name: Clone upstream base
-        run: |
-          git clone --no-checkout https://github.com/ggml-org/llama.cpp.git src-upstream
-          git -C src-upstream checkout "${{ needs.check-release.outputs.base }}"
+      - name: Clone ggml-org/llama.cpp
+        run: git clone --no-checkout https://github.com/ggml-org/llama.cpp.git repo
 
-      - name: Pack and upload upstream source
+      - name: Prepare and upload upstream source
         if: needs.check-release.outputs.build_upstream == 'true'
-        run: tar -cf upstream-src.tar -C src-upstream .
+        run: |
+          cp -a repo src-upstream
+          git -C src-upstream checkout "${{ needs.check-release.outputs.upstream_ref }}"
+          tar -cf upstream-src.tar -C src-upstream .
 
       - name: Upload upstream source artifact
         if: needs.check-release.outputs.build_upstream == 'true'
@@ -136,27 +129,23 @@ jobs:
           retention-days: 1
           compression-level: 0
 
-      - name: Clone Unsloth pin scripts and apply pr-set.json
+      - name: Prepare Unsloth source and apply pr-set.json pins
         if: needs.check-release.outputs.build_unsloth == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp -a src-upstream src-unsloth
+          cp -a repo src-unsloth
+          git -C src-unsloth checkout "${{ needs.check-release.outputs.unsloth_base }}"
           git clone --depth 1 --branch "${{ needs.check-release.outputs.unsloth_ref }}" \
             https://github.com/unslothai/llama.cpp.git unsloth
 
           python3 - <<'PY'
-          import json, os, re, subprocess, sys, urllib.request
+          import json, os, re, subprocess, urllib.request
           from pathlib import Path
-
-          pr_file = Path("unsloth/scripts/unsloth/pr-set.json")
-          if not pr_file.exists():
-              print("No pr-set.json found; using clean upstream base.")
-              sys.exit(0)
 
           src = Path("src-unsloth").resolve()
           additive = Path("unsloth/scripts/unsloth/additive_merge.py").resolve()
-          pr_set = json.loads(pr_file.read_text())
+          pr_set = json.loads(Path("unsloth/scripts/unsloth/pr-set.json").read_text())
 
           def run(cmd, check=True):
               return subprocess.run(cmd, cwd=src, check=check)
@@ -170,19 +159,21 @@ jobs:
 
           for entry in pr_set.get("prs", []):
               url = entry["url"] if isinstance(entry, dict) else entry
+              required = entry.get("required", True) if isinstance(entry, dict) else True
               m = pat.match(url)
               if not m:
                   raise ValueError(f"Unrecognized pin URL: {url}")
               repo, pr_num, sha = m.groups()
 
-              req = urllib.request.Request(
-                  f"https://api.github.com/repos/{repo}/pulls/{pr_num}",
-                  headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-              )
-              with urllib.request.urlopen(req) as resp:
-                  if json.loads(resp.read())["state"] != "open":
-                      print(f"Skipping closed/merged pin {repo}#{pr_num}")
-                      continue
+              if not required:
+                  req = urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/pulls/{pr_num}",
+                      headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+                  )
+                  with urllib.request.urlopen(req) as resp:
+                      if json.loads(resp.read())["state"] != "open":
+                          print(f"Skipping closed optional pin {repo}#{pr_num}")
+                          continue
 
               print(f"Merging {repo}#{pr_num} @ {sha[:9]} ...")
               run(["git", "fetch", "--no-tags", f"https://github.com/{repo}.git", sha])
@@ -191,12 +182,10 @@ jobs:
                   print(f"Conflict on {repo}#{pr_num}, running additive_merge.py ...")
                   run(["python3", str(additive)], check=True)
                   run(["git", "add", "-A"])
-                  run(["git", "commit", "--no-edit", "--allow-empty"])
+                  run(["git", "commit", "--no-edit"])
           PY
 
-      - name: Pack unsloth source
-        if: needs.check-release.outputs.build_unsloth == 'true'
-        run: tar -cf unsloth-src.tar -C src-unsloth .
+          tar -cf unsloth-src.tar -C src-unsloth .
 
       - name: Upload unsloth source artifact
         if: needs.check-release.outputs.build_unsloth == 'true'
@@ -260,7 +249,7 @@ jobs:
               echo "EOF"
             } >> "$GITHUB_OUTPUT"
           else
-            PINNED="${{ needs.check-release.outputs.unsloth_tag }}"
+            PINNED="${{ needs.check-release.outputs.unsloth_ref }}"
             echo "artifact=unsloth-src" >> "$GITHUB_OUTPUT"
             {
               echo "tags<<EOF"
