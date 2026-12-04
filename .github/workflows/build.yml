@@ -40,6 +40,7 @@ jobs:
       cuda_version: ${{ steps.check.outputs.cuda_version }}
       build_upstream: ${{ steps.check.outputs.build_upstream }}
       build_unsloth: ${{ steps.check.outputs.build_unsloth }}
+      flavors: ${{ steps.check.outputs.flavors }}
     steps:
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -76,13 +77,6 @@ jobs:
           UPSTREAM_TAG="${SAFE_BASE}"
           UNSLOTH_TAG="${SAFE_BASE}-${UNSLOTH_SHA}"
 
-          echo "repo_lc=${REPO_LC}" >> "$GITHUB_OUTPUT"
-          echo "cuda_version=${CUDA_VER}" >> "$GITHUB_OUTPUT"
-          echo "base=${BASE}" >> "$GITHUB_OUTPUT"
-          echo "unsloth_ref=${UNSLOTH_REF}" >> "$GITHUB_OUTPUT"
-          echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
-          echo "unsloth_tag=${UNSLOTH_TAG}" >> "$GITHUB_OUTPUT"
-
           BUILD_UPSTREAM=false
           BUILD_UNSLOTH=false
 
@@ -100,12 +94,22 @@ jobs:
             done
           fi
 
+          FLAVORS=$(jq -nc --argjson up "${BUILD_UPSTREAM}" --argjson un "${BUILD_UNSLOTH}" \
+            '[if $up then "upstream" else empty end, if $un then "unsloth" else empty end]')
+
+          echo "repo_lc=${REPO_LC}" >> "$GITHUB_OUTPUT"
+          echo "cuda_version=${CUDA_VER}" >> "$GITHUB_OUTPUT"
+          echo "base=${BASE}" >> "$GITHUB_OUTPUT"
+          echo "unsloth_ref=${UNSLOTH_REF}" >> "$GITHUB_OUTPUT"
+          echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+          echo "unsloth_tag=${UNSLOTH_TAG}" >> "$GITHUB_OUTPUT"
           echo "build_upstream=${BUILD_UPSTREAM}" >> "$GITHUB_OUTPUT"
           echo "build_unsloth=${BUILD_UNSLOTH}" >> "$GITHUB_OUTPUT"
+          echo "flavors=${FLAVORS}" >> "$GITHUB_OUTPUT"
 
   prepare-source:
     needs: check-release
-    if: needs.check-release.outputs.build_upstream == 'true' || needs.check-release.outputs.build_unsloth == 'true'
+    if: needs.check-release.outputs.flavors != '[]'
     runs-on: ubuntu-latest
     steps:
       - name: Clone upstream base
@@ -199,9 +203,7 @@ jobs:
 
   build:
     needs: [check-release, prepare-source]
-    if: |
-      (matrix.flavor == 'upstream' && needs.check-release.outputs.build_upstream == 'true') ||
-      (matrix.flavor == 'unsloth' && needs.check-release.outputs.build_unsloth == 'true')
+    if: needs.check-release.outputs.flavors != '[]'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -209,7 +211,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        flavor: [upstream, unsloth]
+        flavor: ${{ fromJson(needs.check-release.outputs.flavors) }}
         variant:
           - tag: server
             dockerfile: .devops/cpu.Dockerfile
