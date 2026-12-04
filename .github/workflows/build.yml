@@ -1,14 +1,26 @@
-name: Build Unsloth llama-server
+name: Build llama-server (Upstream + Unsloth)
 
 on:
   schedule:
     - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
-      ref:
-        description: "Release tag in unslothai/llama.cpp (empty = latest)"
+      upstream_ref:
+        description: "Tag, branch, or SHA in ggml-org/llama.cpp (empty = latest release)"
         required: false
         default: ""
+      unsloth_ref:
+        description: "Branch or tag in unslothai/llama.cpp for PR pins"
+        required: false
+        default: "main"
+      flavor:
+        description: "Which image flavor(s) to build"
+        type: choice
+        options:
+          - all
+          - upstream
+          - unsloth
+        default: "all"
       cuda_version:
         description: "CUDA toolkit version (e.g. 13.5.0, 13.1.1, 13.0.2)"
         required: false
@@ -20,11 +32,14 @@ jobs:
     permissions:
       packages: read
     outputs:
-      ref: ${{ steps.check.outputs.ref }}
       base: ${{ steps.check.outputs.base }}
+      unsloth_ref: ${{ steps.check.outputs.unsloth_ref }}
+      upstream_tag: ${{ steps.check.outputs.upstream_tag }}
+      unsloth_tag: ${{ steps.check.outputs.unsloth_tag }}
       repo_lc: ${{ steps.check.outputs.repo_lc }}
       cuda_version: ${{ steps.check.outputs.cuda_version }}
-      should_build: ${{ steps.check.outputs.should_build }}
+      build_upstream: ${{ steps.check.outputs.build_upstream }}
+      build_unsloth: ${{ steps.check.outputs.build_unsloth }}
     steps:
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -33,62 +48,105 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Check for new Unsloth release
+      - name: Check upstream release and Unsloth pins
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           REPO_LC="${GITHUB_REPOSITORY,,}"
           CUDA_VER="${{ github.event.inputs.cuda_version || '13.5.0' }}"
+          UNSLOTH_REF="${{ github.event.inputs.unsloth_ref || 'main' }}"
+          FLAVOR="${{ github.event.inputs.flavor || 'all' }}"
+
+          if [ -n "${{ github.event.inputs.upstream_ref }}" ]; then
+            BASE="${{ github.event.inputs.upstream_ref }}"
+          else
+            BASE=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=1" | jq -r '.[0].tag_name')
+          fi
+
+          UNSLOTH_SHA=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/unslothai/llama.cpp/commits?sha=${UNSLOTH_REF}&path=scripts/unsloth&per_page=1" | jq -r '.[0].sha[:7]')
+          if [ -z "${UNSLOTH_SHA}" ] || [ "${UNSLOTH_SHA}" = "null" ]; then
+            UNSLOTH_SHA=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/unslothai/llama.cpp/commits/${UNSLOTH_REF}" | jq -r '.sha[:7]')
+          fi
+
+          SAFE_BASE="${BASE//\//-}"
+          UPSTREAM_TAG="${SAFE_BASE}"
+          UNSLOTH_TAG="${SAFE_BASE}-${UNSLOTH_SHA}"
+
           echo "repo_lc=${REPO_LC}" >> "$GITHUB_OUTPUT"
           echo "cuda_version=${CUDA_VER}" >> "$GITHUB_OUTPUT"
-
-          if [ -n "${{ github.event.inputs.ref }}" ]; then
-            TAG="${{ github.event.inputs.ref }}"
-          else
-            TAG=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
-              "https://api.github.com/repos/unslothai/llama.cpp/releases?per_page=1" | jq -r '.[0].tag_name')
-          fi
-          BASE="${TAG%%-mix-*}"
-          echo "ref=${TAG}" >> "$GITHUB_OUTPUT"
           echo "base=${BASE}" >> "$GITHUB_OUTPUT"
+          echo "unsloth_ref=${UNSLOTH_REF}" >> "$GITHUB_OUTPUT"
+          echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+          echo "unsloth_tag=${UNSLOTH_TAG}" >> "$GITHUB_OUTPUT"
+
+          BUILD_UPSTREAM=false
+          BUILD_UNSLOTH=false
 
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "should_build=true" >> "$GITHUB_OUTPUT"
-            exit 0
+            [[ "${FLAVOR}" == "all" || "${FLAVOR}" == "upstream" ]] && BUILD_UPSTREAM=true
+            [[ "${FLAVOR}" == "all" || "${FLAVOR}" == "unsloth" ]] && BUILD_UNSLOTH=true
+          else
+            for VARIANT in server server-cuda13 server-cuda13-sm89 server-rocm server-vulkan; do
+              if ! docker manifest inspect "ghcr.io/${REPO_LC}:${VARIANT}-${UPSTREAM_TAG}" > /dev/null 2>&1; then
+                BUILD_UPSTREAM=true
+              fi
+              if ! docker manifest inspect "ghcr.io/${REPO_LC}:${VARIANT}-unsloth-${UNSLOTH_TAG}" > /dev/null 2>&1; then
+                BUILD_UNSLOTH=true
+              fi
+            done
           fi
 
-          for VARIANT in server server-cuda13 server-cuda13-sm89 server-rocm server-vulkan; do
-            if ! docker manifest inspect "ghcr.io/${REPO_LC}:${VARIANT}-${TAG}" > /dev/null 2>&1; then
-              echo "should_build=true" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          done
-          echo "should_build=false" >> "$GITHUB_OUTPUT"
+          echo "build_upstream=${BUILD_UPSTREAM}" >> "$GITHUB_OUTPUT"
+          echo "build_unsloth=${BUILD_UNSLOTH}" >> "$GITHUB_OUTPUT"
 
   prepare-source:
     needs: check-release
-    if: needs.check-release.outputs.should_build == 'true'
+    if: needs.check-release.outputs.build_upstream == 'true' || needs.check-release.outputs.build_unsloth == 'true'
     runs-on: ubuntu-latest
     steps:
-      - name: Clone upstream base and Unsloth pin scripts
+      - name: Clone upstream base
         run: |
-          git clone --no-checkout https://github.com/ggml-org/llama.cpp.git src
-          git -C src checkout "${{ needs.check-release.outputs.base }}"
-          git clone --depth 1 --branch "${{ needs.check-release.outputs.ref }}" \
-            https://github.com/unslothai/llama.cpp.git unsloth
+          git clone --no-checkout https://github.com/ggml-org/llama.cpp.git src-upstream
+          git -C src-upstream checkout "${{ needs.check-release.outputs.base }}"
 
-      - name: Apply Unsloth pr-set.json pins
+      - name: Pack and upload upstream source
+        if: needs.check-release.outputs.build_upstream == 'true'
+        run: tar -cf upstream-src.tar -C src-upstream .
+
+      - name: Upload upstream source artifact
+        if: needs.check-release.outputs.build_upstream == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-src
+          path: upstream-src.tar
+          retention-days: 1
+          compression-level: 0
+
+      - name: Clone Unsloth pin scripts and apply pr-set.json
+        if: needs.check-release.outputs.build_unsloth == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          cp -a src-upstream src-unsloth
+          git clone --depth 1 --branch "${{ needs.check-release.outputs.unsloth_ref }}" \
+            https://github.com/unslothai/llama.cpp.git unsloth
+
           python3 - <<'PY'
-          import json, os, re, subprocess, urllib.request
+          import json, os, re, subprocess, sys, urllib.request
           from pathlib import Path
 
-          src = Path("src").resolve()
+          pr_file = Path("unsloth/scripts/unsloth/pr-set.json")
+          if not pr_file.exists():
+              print("No pr-set.json found; using clean upstream base.")
+              sys.exit(0)
+
+          src = Path("src-unsloth").resolve()
           additive = Path("unsloth/scripts/unsloth/additive_merge.py").resolve()
-          pr_set = json.loads(Path("unsloth/scripts/unsloth/pr-set.json").read_text())
+          pr_set = json.loads(pr_file.read_text())
 
           def run(cmd, check=True):
               return subprocess.run(cmd, cwd=src, check=check)
@@ -102,21 +160,19 @@ jobs:
 
           for entry in pr_set.get("prs", []):
               url = entry["url"] if isinstance(entry, dict) else entry
-              required = entry.get("required", True) if isinstance(entry, dict) else True
               m = pat.match(url)
               if not m:
                   raise ValueError(f"Unrecognized pin URL: {url}")
               repo, pr_num, sha = m.groups()
 
-              if not required:
-                  req = urllib.request.Request(
-                      f"https://api.github.com/repos/{repo}/pulls/{pr_num}",
-                      headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-                  )
-                  with urllib.request.urlopen(req) as resp:
-                      if json.loads(resp.read())["state"] != "open":
-                          print(f"Skipping closed optional pin {repo}#{pr_num}")
-                          continue
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/pulls/{pr_num}",
+                  headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+              )
+              with urllib.request.urlopen(req) as resp:
+                  if json.loads(resp.read())["state"] != "open":
+                      print(f"Skipping closed/merged pin {repo}#{pr_num}")
+                      continue
 
               print(f"Merging {repo}#{pr_num} @ {sha[:9]} ...")
               run(["git", "fetch", "--no-tags", f"https://github.com/{repo}.git", sha])
@@ -125,22 +181,27 @@ jobs:
                   print(f"Conflict on {repo}#{pr_num}, running additive_merge.py ...")
                   run(["python3", str(additive)], check=True)
                   run(["git", "add", "-A"])
-                  run(["git", "commit", "--no-edit"])
+                  run(["git", "commit", "--no-edit", "--allow-empty"])
           PY
 
-      - name: Pack merged source tree
-        run: tar -cf merged-src.tar -C src .
+      - name: Pack unsloth source
+        if: needs.check-release.outputs.build_unsloth == 'true'
+        run: tar -cf unsloth-src.tar -C src-unsloth .
 
-      - name: Upload merged source artifact
+      - name: Upload unsloth source artifact
+        if: needs.check-release.outputs.build_unsloth == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: merged-src
-          path: merged-src.tar
+          name: unsloth-src
+          path: unsloth-src.tar
           retention-days: 1
           compression-level: 0
 
   build:
     needs: [check-release, prepare-source]
+    if: |
+      (matrix.flavor == 'upstream' && needs.check-release.outputs.build_upstream == 'true') ||
+      (matrix.flavor == 'unsloth' && needs.check-release.outputs.build_unsloth == 'true')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -148,7 +209,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
+        flavor: [upstream, unsloth]
+        variant:
           - tag: server
             dockerfile: .devops/cpu.Dockerfile
             free_disk: false
@@ -175,22 +237,47 @@ jobs:
             build_args: ""
 
     steps:
+      - name: Resolve image tags and artifact
+        id: meta
+        run: |
+          REPO="ghcr.io/${{ needs.check-release.outputs.repo_lc }}"
+          BASE_TAG="${{ matrix.variant.tag }}"
+          if [ "${{ matrix.flavor }}" = "upstream" ]; then
+            PINNED="${{ needs.check-release.outputs.upstream_tag }}"
+            echo "artifact=upstream-src" >> "$GITHUB_OUTPUT"
+            {
+              echo "tags<<EOF"
+              echo "${REPO}:${BASE_TAG}"
+              echo "${REPO}:${BASE_TAG}-${PINNED}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            PINNED="${{ needs.check-release.outputs.unsloth_tag }}"
+            echo "artifact=unsloth-src" >> "$GITHUB_OUTPUT"
+            {
+              echo "tags<<EOF"
+              echo "${REPO}:${BASE_TAG}-unsloth"
+              echo "${REPO}:${BASE_TAG}-unsloth-${PINNED}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Free disk space (required for CUDA 13 / ROCm dev images)
-        if: matrix.free_disk
+        if: matrix.variant.free_disk
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
           sudo docker image prune --all --force
 
-      - name: Download merged source artifact
+      - name: Download source artifact
         uses: actions/download-artifact@v4
         with:
-          name: merged-src
+          name: ${{ steps.meta.outputs.artifact }}
 
-      - name: Unpack merged source
+      - name: Unpack source
         run: |
           mkdir src
-          tar -xf merged-src.tar -C src
-          rm -f merged-src.tar
+          tar -xf "${{ steps.meta.outputs.artifact }}.tar" -C src
+          rm -f "${{ steps.meta.outputs.artifact }}.tar"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -202,16 +289,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push ${{ matrix.tag }}
+      - name: Build and push ${{ matrix.variant.tag }} (${{ matrix.flavor }})
         uses: docker/build-push-action@v6
         with:
           context: ./src
-          file: ./src/${{ matrix.dockerfile }}
+          file: ./src/${{ matrix.variant.dockerfile }}
           target: server
           push: true
-          build-args: ${{ matrix.build_args }}
-          tags: |
-            ghcr.io/${{ needs.check-release.outputs.repo_lc }}:${{ matrix.tag }}
-            ghcr.io/${{ needs.check-release.outputs.repo_lc }}:${{ matrix.tag }}-${{ needs.check-release.outputs.ref }}
-          cache-from: type=gha,scope=${{ matrix.tag }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.tag }}
+          build-args: ${{ matrix.variant.build_args }}
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha,scope=${{ matrix.variant.tag }}-${{ matrix.flavor }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.variant.tag }}-${{ matrix.flavor }}
