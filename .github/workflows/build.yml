@@ -133,14 +133,19 @@ jobs:
         if: needs.check-release.outputs.build_unsloth == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FALLBACK_BASE: ${{ needs.check-release.outputs.unsloth_base }}
         run: |
-          cp -a repo src-unsloth
-          git -C src-unsloth checkout "${{ needs.check-release.outputs.unsloth_base }}"
           git clone --depth 1 --branch "${{ needs.check-release.outputs.unsloth_ref }}" \
             https://github.com/unslothai/llama.cpp.git unsloth
 
+          BASE_REF=$(jq -r '.base // empty' unsloth/scripts/unsloth/pr-set.json)
+          BASE_REF="${BASE_REF:-$FALLBACK_BASE}"
+
+          cp -a repo src-unsloth
+          git -C src-unsloth checkout "${BASE_REF}"
+
           python3 - <<'PY'
-          import json, os, re, subprocess, urllib.request
+          import json, os, re, subprocess, sys, urllib.request
           from pathlib import Path
 
           src = Path("src-unsloth").resolve()
@@ -183,6 +188,58 @@ jobs:
                   run(["python3", str(additive)], check=True)
                   run(["git", "add", "-A"])
                   run(["git", "commit", "--no-edit"])
+
+          # Verify and reconcile GGML_OP_COUNT after additive PR merges
+          def strip_c_comments(text: str) -> str:
+              c_pat = re.compile(
+                  r'//.*?$|/\*.*?\*/|\'(?:\\.|[^\\\'])*\'|"(?:\\.|[^\\"])*"',
+                  re.DOTALL | re.MULTILINE,
+              )
+              return c_pat.sub(lambda m: m.group(0) if m.group(0).startswith(('"', "'")) else " ", text)
+
+          ggml_h = src / "ggml/include/ggml.h"
+          ggml_c = src / "ggml/src/ggml.c"
+          h_clean = strip_c_comments(ggml_h.read_text())
+          c_raw = ggml_c.read_text()
+          c_clean = strip_c_comments(c_raw)
+
+          m_enum = re.search(r'\benum\s+ggml_op\s*\{(.*?)\};', h_clean, re.DOTALL)
+          if not m_enum:
+              raise RuntimeError("Could not locate enum ggml_op in ggml.h")
+          enum_body = re.split(r'\bGGML_OP_COUNT\b', m_enum.group(1))[0]
+          enum_body = re.sub(r'^\s*#.*$', '', enum_body, flags=re.MULTILINE)
+          enum_count = sum(1 for item in enum_body.split(",") if item.strip())
+
+          def count_array_items(array_name: str) -> int:
+              m = re.search(rf'\b{array_name}\s*\[[^\]]*\]\s*=\s*\{{(.*?)\}};', c_clean, re.DOTALL)
+              if not m:
+                  raise RuntimeError(f"Could not locate {array_name} in ggml.c")
+              body = re.sub(r'^\s*#.*$', '', m.group(1), flags=re.MULTILINE)
+              return sum(1 for item in body.split(",") if item.strip())
+
+          name_count = count_array_items("GGML_OP_NAME")
+          symbol_count = count_array_items("GGML_OP_SYMBOL")
+
+          if not (enum_count == name_count == symbol_count):
+              print(
+                  f"ERROR: GGML op table desync: enum={enum_count}, "
+                  f"GGML_OP_NAME={name_count}, GGML_OP_SYMBOL={symbol_count}",
+                  file=sys.stderr,
+              )
+              run(["git", "diff", "ggml/include/ggml.h", "ggml/src/ggml.c"], check=False)
+              sys.exit(1)
+
+          assert_pat = re.compile(r'static_assert\(\s*GGML_OP_COUNT\s*==\s*\d+\s*,\s*"GGML_OP_COUNT\s*!=\s*\d+"\s*\)\s*;')
+          expected_assert = f'static_assert(GGML_OP_COUNT == {enum_count}, "GGML_OP_COUNT != {enum_count}");'
+          c_fixed = assert_pat.sub(expected_assert, c_raw)
+          # Collapse duplicate consecutive static_assert lines if additive_merge duplicated them
+          c_fixed = re.sub(rf'({re.escape(expected_assert)}\s*\n)\s*{re.escape(expected_assert)}\s*\n', r'\1', c_fixed)
+
+          if c_fixed != c_raw:
+              print(f"Synced GGML_OP_COUNT static_asserts in ggml.c to {enum_count}")
+              ggml_c.write_text(c_fixed)
+              run(["git", "add", "ggml/src/ggml.c"])
+              run(["git", "commit", "-m", f"Sync GGML_OP_COUNT static_assert to {enum_count}"])
           PY
 
           tar -cf unsloth-src.tar -C src-unsloth .
